@@ -5,10 +5,12 @@ Real loopback providers (FakeLLMServer); assertions are on what each server actu
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
+import hermes_cli.plugins as plugins_mod
 from hermes_cli.plugins import VALID_HOOKS
 from run_agent import AIAgent
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text, write_hermes_home
@@ -50,21 +52,65 @@ def test_hook_is_registered():
     assert "select_turn_route" in VALID_HOOKS
 
 
-def test_plugin_routes_one_turn_then_main_model_returns(tmp_path, monkeypatch):
+_PLUGIN = """
+import json, os
+from pathlib import Path
+
+def route(**kwargs):
+    with open(Path(os.environ["HERMES_HOME"]) / "route-calls.jsonl", "a") as out:
+        out.write(json.dumps(kwargs) + "\\n")
+    if "route me" in kwargs["user_message"]:
+        return json.loads(os.environ["TEST_ROUTE"])
+
+def register(ctx):
+    ctx.register_hook("select_turn_route", route)
+"""
+
+
+def _install_directory_plugin(home: Path, monkeypatch, route: dict) -> Path:
+    """Write and enable a router plugin in *home* for real discovery; returns the file its calls land in."""
+    plugin = home / "plugins" / "turn-router"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.yaml").write_text("name: turn-router\nversion: 0.0.1\n", encoding="utf-8")
+    (plugin / "__init__.py").write_text(_PLUGIN, encoding="utf-8")
+    with (home / "config.yaml").open("a", encoding="utf-8") as config:
+        config.write("plugins:\n  enabled: [turn-router]\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("TEST_ROUTE", json.dumps(route))
+    monkeypatch.setattr(plugins_mod, "_plugin_manager", plugins_mod.PluginManager())
+    plugins_mod.discover_plugins(force=True)
+    return home / "route-calls.jsonl"
+
+
+def _system(request: dict) -> str:
+    return next(m["content"] for m in request["messages"] if m["role"] == "system")
+
+
+def test_directory_plugin_routes_one_turn_then_main_model_returns(tmp_path, monkeypatch):
+    """A discovered plugin routes one turn; prompt, reasoning and model are the session's again after it."""
     with FakeLLMServer([Text("main one"), Text("main three")]) as main, FakeLLMServer([Text("routed")]) as routed:
-        monkeypatch.setenv("HERMES_HOME", str(_home(tmp_path, main.base_url, routed.base_url)))
-        calls = _install(monkeypatch, lambda user_message, **_: _route(routed.base_url) if "route me" in user_message else None)
-        agent = _agent(main.base_url)
+        home = _home(tmp_path, main.base_url, routed.base_url)
+        log = _install_directory_plugin(home, monkeypatch, {**_route(routed.base_url), "reasoning_effort": "low"})
+        agent = _agent(main.base_url, reasoning_config={"enabled": True, "effort": "high"})
+        efforts: list = []
+        record = lambda *_a, **_k: efforts.append((agent.model, agent.reasoning_config["effort"]))
+        for server in (main, routed):
+            respond = server._next_main
+            monkeypatch.setattr(server, "_next_main", lambda rec, respond=respond: (record(), respond(rec))[1])
         first = agent.run_conversation("plain question")
         second = agent.run_conversation("please route me", conversation_history=first["messages"])
         agent.run_conversation("plain again", conversation_history=second["messages"])
 
-        assert [r["model"] for r in routed.main_requests()] == ["routed-model"]
-        assert [r["model"] for r in main.main_requests()] == ["fake-model", "fake-model"]
+        before, after = main.main_requests()
+        (during,) = routed.main_requests()
+        assert [r["model"] for r in (before, during, after)] == ["fake-model", "routed-model", "fake-model"]
+        assert efforts == [("fake-model", "high"), ("routed-model", "low"), ("fake-model", "high")]
+        assert "routed-model" in _system(during) and _system(after) == _system(before)
         assert second["model"] == "routed-model"
         assert agent.model == "fake-model" and agent._fallback_activated is False
-        assert calls[1]["user_message"] == "please route me"
-        assert calls[1]["session_model"] == "fake-model"
+        calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        assert [c["user_message"] for c in calls] == ["plain question", "please route me", "plain again"]
+        assert {c["session_model"] for c in calls} == {"fake-model"}
 
 
 @pytest.mark.parametrize("answer", ["raises", "garbage", "no-model"])
@@ -81,6 +127,25 @@ def test_broken_or_empty_answer_runs_on_main_model(tmp_path, monkeypatch, answer
         result = _agent(main.base_url).run_conversation("hello")
         assert result["model"] == "fake-model"
         assert routed.main_requests() == []
+
+
+@pytest.mark.parametrize("bad", [
+    {"model": 123}, {"model": "   "}, {"model": ["routed-model"]}, {"provider": 7}, {"base_url": ["x"]},
+    {"api_key": 5}, {"reasoning_effort": 3},
+])
+def test_route_with_a_malformed_field_is_skipped(monkeypatch, bad):
+    """One malformed field voids that answer (nothing is stringified); a later valid answer still wins."""
+    from types import SimpleNamespace
+    from agent.voice_turn_route import _plugin_route
+    good = {"model": "good-model"}
+    answers = [{"provider": "custom", "model": "routed-model", **bad}]
+    monkeypatch.setattr("hermes_cli.plugins.has_hook", lambda _name: True)
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda _name, **_: answers)
+    agent = SimpleNamespace(session_id="s", platform="cli", provider="p", model="m")
+    messages = [{"role": "user", "content": "hi"}]
+    assert _plugin_route(agent, messages) is None
+    answers.append(good)
+    assert _plugin_route(agent, messages) == good
 
 
 def test_route_too_large_for_its_window_runs_on_main_model(tmp_path, monkeypatch):
@@ -107,6 +172,33 @@ def test_delegated_child_is_not_routed(tmp_path, monkeypatch):
         parent.close()
         assert calls == [] and routed.main_requests() == []
         assert [r["model"] for r in main.main_requests()] == ["fake-model"]
+
+
+def test_scheduled_job_keeps_its_pinned_model(tmp_path, monkeypatch):
+    """A real cron run of a job with its own model is never offered to the plugin."""
+    from tests.cron.conftest import owner_execution_runner
+    with FakeLLMServer([Text("job done")]) as main, FakeLLMServer([Text("routed")]) as routed:
+        home = _home(tmp_path, main.base_url, routed.base_url)
+        log = _install_directory_plugin(home, monkeypatch, _route(routed.base_url))
+        job = {"id": "pinned", "name": "pinned", "prompt": "route me", "model": "pinned-model", "deliver": "local",
+               "schedule": {"kind": "interval", "minutes": 60}}
+        success, _output, response, error = owner_execution_runner()(job)
+        assert success, error
+        assert response == "job done"
+        assert [r["model"] for r in main.main_requests()] == ["pinned-model"]
+        assert routed.main_requests() == [] and not log.exists()
+
+
+def test_kanban_worker_keeps_its_card_model(tmp_path, monkeypatch):
+    """A dispatcher-owned worker (``platform="cli"``) runs its card's model, not the plugin's pick."""
+    with FakeLLMServer([Text("card done")]) as main, FakeLLMServer([Text("routed")]) as routed:
+        home = _home(tmp_path, main.base_url, routed.base_url)
+        log = _install_directory_plugin(home, monkeypatch, _route(routed.base_url))
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_card")
+        monkeypatch.setenv("HERMES_KANBAN_STOP_NUDGE", "0")
+        result = _agent(main.base_url, platform="cli").run_conversation("route me")
+        assert result["model"] == "fake-model"
+        assert routed.main_requests() == [] and not log.exists()
 
 
 @pytest.mark.parametrize("origin", ["background_review", "side_question"])

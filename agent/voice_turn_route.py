@@ -26,6 +26,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from agent.delegation_context import owned_kanban_task
 from agent.route_verdicts import ROUTE_VERDICT_FIELDS
 from session_rules.turns import VOICE_ASIDE_DISPLAY_METADATA_KEY
 
@@ -349,10 +350,24 @@ def _message_text(content: Any) -> tuple[str, bool]:
 
 
 def _is_user_turn(agent: Any) -> bool:
-    """False for a delegated child (its model is the delegation's choice) and for internal forks
-    (background review, ``/btw``, curator), which replay a cached prefix or run a configured model."""
+    """False for a delegated child (its model is the delegation's choice), for scheduled work (a cron
+    job or Kanban card runs the model configured for it) and for internal forks (background review,
+    ``/btw``, curator), which replay a cached prefix or run a configured model."""
     return (int(getattr(agent, "_delegate_depth", 0) or 0) == 0
+            and getattr(agent, "platform", None) != "cron"
+            and not owned_kanban_task()
             and getattr(agent, "_memory_write_origin", "assistant_tool") == "assistant_tool")
+
+
+def _valid_route(answer: Any) -> bool:
+    """Whether a plugin's answer is a usable route entry. Checked before binding, which stringifies
+    its fields and would send a malformed model name to the provider."""
+    if not isinstance(answer, dict):
+        return False
+    model, effort = answer.get("model"), answer.get("reasoning_effort")
+    return (isinstance(model, str) and bool(model.strip())
+            and all(isinstance(answer.get(name), (str, type(None))) for name in ("provider", "base_url", "api_key"))
+            and (effort is None or isinstance(effort, (str, bool, dict))))
 
 
 def _plugin_route(agent: Any, messages: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -382,7 +397,9 @@ def _plugin_route(agent: Any, messages: list[dict[str, Any]]) -> Optional[dict[s
     except Exception:  # health: allow BLE001 -- a broken plugin must not fail the turn
         logger.warning("select_turn_route hook failed; the turn runs on the main model", exc_info=True)
         return None
-    route = next((a for a in answers if isinstance(a, dict) and a.get("model")), None)
+    route = next((a for a in answers if _valid_route(a)), None)
+    if route is None and answers:
+        logger.warning("select_turn_route returned no valid route; the turn runs on the main model")
     return dict(route) if route else None
 
 

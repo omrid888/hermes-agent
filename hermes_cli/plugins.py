@@ -116,10 +116,10 @@ VALID_HOOKS: set[str] = {
     "pre_tool_call", "on_tool_start", "post_tool_call", "transform_terminal_output", "transform_tool_result",
     # transform_llm_output: return a replacement string (first non-None wins) or None.
     "transform_llm_output", "pre_llm_call", "post_llm_call",
-    # select_turn_route: once per user turn, never for subagents or internal forks (agent/voice_turn_route.py).
+    # select_turn_route: once per user turn, never for subagents, cron, Kanban or internal forks (agent/voice_turn_route.py).
     # Kwargs: session_id, platform, user_message, has_attachments, message_count, session_provider,
     # session_model. Return None (main model) or a route entry {"provider", "model", ...} used for this
-    # turn only; first answer wins.
+    # turn only; first valid answer wins. Python plugins only.
     "select_turn_route",
     # Streaming observers (agent.plugin_stream_hooks), off the token path; payloads are immutable
     # normalized text/lifecycle and cannot transform the stream.
@@ -235,7 +235,9 @@ VALID_HOOKS: set[str] = {
 
 # Hooks whose directive the shell-hook response parser has no channel for. VALID_HOOKS doubles as
 # the shell-hook allow-list, so these are refused loudly instead of having output silently ignored.
-SHELL_UNSUPPORTED_HOOKS: set[str] = {"transform_api_error_classification", "pre_background_review", "llm_http_response"}
+SHELL_UNSUPPORTED_HOOKS: set[str] = {
+    "transform_api_error_classification", "pre_background_review", "llm_http_response", "select_turn_route",
+}
 
 _env_enabled = env_var_enabled  # imported by plugins/memory
 

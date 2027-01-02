@@ -270,12 +270,12 @@ class TestParseHooksBlock:
         assert specs[0].timeout == 30
 
 
-    def test_python_only_event_refused(self):
-        # transform_api_error_classification returns a classification directive that
-        # _parse_response has no channel for — a shell registration would
-        # be silently ignored, so it must be refused with a warning.
+    @pytest.mark.parametrize("event", ["transform_api_error_classification", "select_turn_route"])
+    def test_python_only_event_refused(self, event):
+        # These return a directive that _parse_response has no channel for — a shell
+        # registration would be silently ignored, so it must be refused with a warning.
         specs = shell_hooks.spec._parse_hooks_block({
-            "transform_api_error_classification": [
+            event: [
                 {"command": "/tmp/hook.sh"},
             ],
         })
